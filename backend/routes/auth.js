@@ -18,6 +18,7 @@ const { recordAudit, getClientMeta } = require('../utils/audit');
 const {
   cookieBase,
   isAllowedFrontendOrigin,
+  isProduction,
   primaryOrigin,
   publicFrontendOrigin,
   hashToken,
@@ -162,6 +163,7 @@ const sendAndStoreOtp = async (req, user) => {
     });
     throw error;
   }
+  return otp;
 };
 
 router.post('/register', (_req, res) =>
@@ -257,20 +259,33 @@ router.post(
 
       user.loginAttempts = 0;
       user.lockUntil = null;
+      let devOtp = null;
       try {
         await sendAndStoreOtp(req, user);
       } catch {
-        return res.status(503).json({
-          success: false,
-          message: 'We could not deliver a verification code. Please try again later.',
-        });
+        if (isProduction) {
+          return res.status(503).json({
+            success: false,
+            message: 'We could not deliver a verification code. Please try again later.',
+          });
+        }
+        // Development fallback: surface the code on screen when email delivery fails.
+        devOtp = generateOTP();
+        user.otpHash = await bcrypt.hash(devOtp, 12);
+        user.otpExpiry = new Date(Date.now() + OTP_TTL_MS);
+        user.otpAttempts = 0;
+        user.mfaStep = 'otp_pending';
+        await user.save();
       }
       const { token } = await createSession(req, user, 'mfa', 'otp_pending', MFA_TTL_MS);
       res.cookie('mfa_token', token, { ...cookieBase, maxAge: MFA_TTL_MS });
       return res.json({
         success: true,
         nextStep: 'otp',
-        message: 'A verification code was sent to your registered email.',
+        devOtp,
+        message: devOtp
+          ? 'Email delivery failed. Use the development code shown on screen.'
+          : 'A verification code was sent to your registered email.',
       });
     } catch {
       return res.status(500).json({ success: false, message: 'Unable to start authentication.' });
